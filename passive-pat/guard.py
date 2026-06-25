@@ -64,6 +64,17 @@ COMMIT_TOOLS = {
     "pat_reply_thread",
     "pat_upload_deliverable",
 }
+# Commit tools whose HANDLER honours a draft/dry_run request (QA P0-5): they
+# compose the draft + screenshot and DO NOT send/publish. Only these may use the
+# read-mode draft exemption below — a dry_run flag on a tool NOT in this set must
+# NOT slip a real commit through (the original P0-5 footgun: _is_draft waved a
+# dry_run:true send through to a handler that ignored it).
+DRAFT_CAPABLE_TOOLS = {
+    "pat_create_gig",
+    "pat_send_offer",
+    "pat_reply_thread",
+    "pat_upload_deliverable",
+}
 # tools that send buyer/marketplace-facing free text (screened for laws 1-3, 7).
 OUTBOUND_TEXT_TOOLS = {
     "pat_create_gig",
@@ -249,13 +260,19 @@ def risk_governor(**kwargs) -> Optional[Dict[str, Any]]:
         )
 
     # --- Law 10: read-mode discipline ---------------------------------------
-    if cfg.is_read and tool_name in COMMIT_TOOLS and not _is_draft(args):
-        return _block(
-            "read_mode",
-            f"mode='read' (rehearsal): '{tool_name}' would commit externally. "
-            "Produce the draft + screenshot only; flip mode to 'execute' to arm.",
-            tool_name,
-        )
+    # QA P0-5: the draft exemption is honoured ONLY for tools whose handler
+    # actually drafts (DRAFT_CAPABLE_TOOLS). A dry_run flag on any other commit
+    # tool is NOT a free pass and is still vetoed in read mode.
+    if cfg.is_read and tool_name in COMMIT_TOOLS:
+        draft_ok = _is_draft(args) and tool_name in DRAFT_CAPABLE_TOOLS
+        if not draft_ok:
+            return _block(
+                "read_mode",
+                f"mode='read' (rehearsal): '{tool_name}' would commit externally. "
+                "Produce the draft + screenshot only (pass dry_run:true on a "
+                "draft-capable tool, or flip mode to 'execute' to arm).",
+                tool_name,
+            )
 
     # --- Law 11: humanize ALL client-facing text (mandatory) -----------------
     # Block any outbound buyer-facing tool whose copy was not run through the

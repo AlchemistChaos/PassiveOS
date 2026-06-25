@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -160,40 +161,82 @@ def connect(port: int = 9222, session: Optional[str] = None) -> Dict[str, Any]:
     return run(["connect", str(port)], session=session)
 
 
-def _parse_snapshot_elements(raw_json: Any) -> List[Dict[str, Any]]:
-    """Normalise agent-browser's snapshot JSON into a flat list of element dicts
-    each with at least {ref, role, name}. The CLI's tree shape can vary across
-    versions, so we walk defensively."""
+# The VERIFIED stable text-snapshot line shape (agent-browser, confirmed
+# 2026-06-25 against a throwaway page — QA P1-4):
+#     - link "A gig link" [ref=e2, url=https://www.fiverr.com/gigs/abc]
+#     - button "Save & Continue" [ref=e3]
+#     - textbox "Search tags" [ref=e4]
+# i.e.  - <role> "<name>"? [<attrs incl ref=eN, url=...>]?
+# Refs are emitted as ``ref=eN`` and addressed as ``@eN`` for actions; URLs ONLY
+# appear in this text form (the --json shape OMITS them), so the text parser is
+# primary and JSON is the fallback.
+_SNAP_LINE_RE = re.compile(
+    r'^\s*-?\s*(?P<role>[A-Za-z][\w-]*)'           # role token
+    r'(?:\s+"(?P<name>(?:[^"\\]|\\.)*)")?'         # optional "name"
+    r'(?:\s+\[(?P<attrs>[^\]]*)\])?\s*$'           # optional [attrs]
+)
+
+
+def _parse_attrs(attrs: str) -> Dict[str, Any]:
+    """Parse a snapshot ``[...]`` attribute blob (``key=value`` items, comma+
+    space separated; bare flags become True)."""
+    out: Dict[str, Any] = {}
+    for part in (attrs or "").split(", "):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip().strip('"')
+        else:
+            out[part] = True
+    return out
+
+
+def _parse_snapshot_text(text: str) -> List[Dict[str, Any]]:
+    """Parse the STABLE text snapshot into [{ref, role, name, url}] (QA P1-4).
+    This is the PRIMARY parser: it is the only form that carries link urls."""
     out: List[Dict[str, Any]] = []
+    for line in (text or "").splitlines():
+        m = _SNAP_LINE_RE.match(line)
+        if not m:
+            continue
+        attrs = _parse_attrs(m.group("attrs") or "")
+        ref = attrs.get("ref")
+        out.append({
+            "ref": ("@" + str(ref)) if ref else None,
+            "role": m.group("role"),
+            "name": m.group("name") or "",
+            "url": attrs.get("url") if isinstance(attrs.get("url"), str) else None,
+        })
+    return out
 
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            ref = node.get("ref") or node.get("id") or node.get("nodeId")
-            role = node.get("role") or node.get("type")
-            name = (
-                node.get("name")
-                or node.get("text")
-                or node.get("label")
-                or node.get("value")
-                or ""
-            )
-            if ref is not None or role is not None:
-                out.append(
-                    {
-                        "ref": str(ref) if ref is not None else None,
-                        "role": role,
-                        "name": str(name) if name is not None else "",
-                        "url": node.get("url") or node.get("href"),
-                    }
-                )
-            for key in ("children", "nodes", "elements", "tree"):
-                if key in node:
-                    _walk(node[key])
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item)
 
-    _walk(raw_json)
+def _parse_snapshot_json(data: Any) -> List[Dict[str, Any]]:
+    """Fallback parser for the ``--json`` shape, VERIFIED as:
+        {"data": {"refs": {"e1": {"name","role"}, ...}, "snapshot": "<text>"}}.
+    Prefer the embedded text snapshot (it has urls); else use the refs map."""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(data, dict):
+        return out
+    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+    if isinstance(inner, dict):
+        snap_text = inner.get("snapshot")
+        if isinstance(snap_text, str) and snap_text.strip():
+            text_elems = _parse_snapshot_text(snap_text)
+            if text_elems:
+                return text_elems
+        refs = inner.get("refs")
+        if isinstance(refs, dict):
+            for rid, meta in refs.items():
+                if not isinstance(meta, dict):
+                    continue
+                out.append({
+                    "ref": "@" + str(rid),
+                    "role": meta.get("role") or meta.get("type"),
+                    "name": str(meta.get("name") or ""),
+                    "url": meta.get("url") or meta.get("href"),
+                })
     return out
 
 
@@ -204,7 +247,10 @@ def snapshot(
     session: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Take an accessibility-tree snapshot and parse it into elements/refs.
-    Returns {"ok", "elements":[...], "raw": <stdout>, "json": <parsed>, ...}."""
+    Returns {"ok", "elements":[...], "raw": <stdout>, ...}.
+
+    Uses the text form (the stable, url-bearing format) as the primary parse and
+    falls back to JSON if the output is a JSON blob (QA P1-4)."""
     args: List[str] = ["snapshot"]
     if interactive:
         args.append("-i")
@@ -212,10 +258,16 @@ def snapshot(
         args.append("-u")
     if compact:
         args.append("-c")
-    res = run(args, session=session, expect_json=True)
-    elements = _parse_snapshot_elements(res.get("json")) if res.get("json") is not None else []
+    res = run(args, session=session)
+    text = res.get("stdout", "") or ""
+    elements = _parse_snapshot_text(text)
+    if not elements and text.strip().startswith("{"):
+        try:
+            elements = _parse_snapshot_json(json.loads(text))
+        except json.JSONDecodeError:
+            elements = []
     res["elements"] = elements
-    res["raw"] = res.get("stdout", "")
+    res["raw"] = text
     return res
 
 
@@ -320,10 +372,111 @@ def upload(target: str, files, *, by: str = "auto",
     return run(["upload", sel, *[str(f) for f in files]], session=session)
 
 
+def _newest_file(directory: Path, *, exclude: Optional[Path] = None) -> Optional[Path]:
+    try:
+        files = [p for p in directory.iterdir() if p.is_file() and p != exclude]
+    except OSError:
+        return None
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
 def download(target: str, dest_path: str, *, by: str = "auto",
              role: Optional[str] = None, session: Optional[str] = None) -> Dict[str, Any]:
+    """QA P0-3: download into an EXPLICIT dest path (the isolation dir), NOT the
+    human's Downloads. We set --download-path to the dest dir so a click-triggered
+    download also lands there, then VERIFY the file materialised (the CLI can
+    report ok on a resolved click even if no download fired). If a file landed in
+    the dir under a different name, rescue the newest one into dest."""
+    dest = Path(dest_path)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     sel = _resolve_selector(target, by=by, role=role, session=session)
-    return run(["download", sel, str(dest_path)], session=session)
+    res = run(["download", sel, str(dest_path), "--download-path", str(dest.parent)],
+              session=session)
+    res["dest"] = str(dest)
+    try:
+        if not dest.exists() or dest.stat().st_size == 0:
+            newest = _newest_file(dest.parent, exclude=dest)
+            if newest is not None:
+                try:
+                    newest.replace(dest)
+                except OSError:
+                    pass
+        res["downloaded"] = dest.exists() and dest.stat().st_size > 0
+    except OSError:
+        res["downloaded"] = False
+    if not res.get("downloaded"):
+        res["ok"] = False
+        if not res.get("error"):
+            res["error"] = "download did not produce a file at the destination"
+    return res
+
+
+def wait(*, selector: Optional[str] = None, ms: Optional[int] = None,
+         load: Optional[str] = None, text: Optional[str] = None,
+         url: Optional[str] = None, fn: Optional[str] = None,
+         session: Optional[str] = None) -> Dict[str, Any]:
+    """QA P1-2: settle the page before snapshotting (SPA / navigation races).
+    Mirrors agent-browser `wait <sel|ms>` + --load/--text/--url/--fn. Best-effort:
+    callers ignore failures (a missing wait target is not fatal to the flow)."""
+    args: List[str] = ["wait"]
+    if selector:
+        args.append(str(selector))
+    elif ms is not None:
+        args.append(str(int(ms)))
+    if load:
+        args += ["--load", str(load)]
+    if text:
+        args += ["--text", str(text)]
+    if url:
+        args += ["--url", str(url)]
+    if fn:
+        args += ["--fn", str(fn)]
+    return run(args, session=session)
+
+
+def get_title(session: Optional[str] = None) -> Dict[str, Any]:
+    """Page <title> — a reliable PerimeterX signal when the challenge widget is a
+    cross-origin iframe and the a11y snapshot is near-empty (QA P0-2)."""
+    return run(["get", "title"], session=session)
+
+
+def find_and_act(action: str, target: str, *payload: Any,
+                 role: Optional[str] = None, exact: bool = False,
+                 session: Optional[str] = None) -> Dict[str, Any]:
+    """QA P1-3: native semantic-locator fallback. When a fresh @ref can't be
+    resolved, act via agent-browser's `find <locator> <value> <action>` instead
+    of passing raw human text as a (broken) CSS selector. Prefers a
+    role-constrained find, then text, then label/placeholder for inputs."""
+    target = str(target)
+    pay = [str(p) for p in payload]
+    attempts: List[List[str]] = []
+    if role:
+        a = ["find", "role", str(role), action, "--name", target]
+        if exact:
+            a.append("--exact")
+        attempts.append(a + pay)
+    a = ["find", "text", target, action]
+    if exact:
+        a.append("--exact")
+    attempts.append(a + pay)
+    if action in ("fill", "type"):
+        attempts.append(["find", "label", target, action] + pay)
+        attempts.append(["find", "placeholder", target, action] + pay)
+    last: Dict[str, Any] = {"ok": False, "error": "native find matched nothing",
+                            "tried": attempts}
+    for argv in attempts:
+        res = run(argv, session=session)
+        if res.get("ok"):
+            res["resolved"] = "find:" + target
+            return res
+        last = res
+    last["resolved"] = "find:" + target
+    return last
 
 
 def screenshot(path: Optional[str] = None, session: Optional[str] = None) -> Dict[str, Any]:
@@ -384,18 +537,29 @@ def snapshot_then_act(
     snap = snapshot(session=session)
     # Resolve a fresh ref now (unless an explicit ref/selector was forced).
     resolved = target
+    native = False
     if by in ("auto", "text", "role") and not _is_ref(target):
         ref = find_ref(target, role=role, session=session)
         if ref:
             resolved = ref
-            by = "ref"
+            result = fn(ref, *args, by="ref", role=role, session=session)
+        else:
+            # QA P1-3: native semantic-locator fallback (never a raw-text CSS).
+            result = find_and_act(action, target, *args, role=role, session=session)
+            native = True
+            resolved = result.get("resolved", "find:" + str(target))
+    else:
+        result = fn(resolved, *args, by=by, role=role, session=session)
 
-    result = fn(resolved, *args, by=by, role=role, session=session)
     return {
         "ok": bool(result.get("ok")),
         "action": action,
         "target": target,
         "resolved": resolved,
+        "native_find": native,
         "snapshot_ok": bool(snap.get("ok")),
+        # QA P0-1: surface the snapshot so callers can wall-check after acting.
+        "raw": snap.get("raw", ""),
+        "elements": snap.get("elements") or [],
         "result": result,
     }

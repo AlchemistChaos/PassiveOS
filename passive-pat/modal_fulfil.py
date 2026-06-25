@@ -154,6 +154,51 @@ def build_pat_sandbox_image():
 # --------------------------------------------------------------------------- #
 # Modal availability / cred detection.
 # --------------------------------------------------------------------------- #
+def _load_env_local() -> Optional[str]:
+    """Source Modal (and any other) creds from the repo's ``.env.local`` so an
+    IN-LOOP W4 tool call has ``MODAL_TOKEN_ID`` / ``MODAL_TOKEN_SECRET`` even when
+    the process was not launched via pat-run.sh (e.g. ``hermes -p passive-pat``).
+
+    Without these there is no ``~/.modal.toml`` and W4 silently falls back to the
+    LOCAL FIXTURE (not the done-check proof). Existing env vars always win; we
+    only fill the gaps. Honours ``PAT_ENV_FILE``; else searches upward from this
+    module for the closest ``.env.local``. Returns the path used (or None)."""
+    if os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"):
+        return None  # already present — nothing to do
+    candidates: List[Path] = []
+    override = os.environ.get("PAT_ENV_FILE")
+    if override:
+        candidates.append(Path(override))
+    here = Path(__file__).resolve()
+    for parent in [here.parent, *here.parents]:
+        candidates.append(parent / ".env.local")
+    seen = set()
+    for path in candidates:
+        try:
+            rp = path.resolve()
+            if rp in seen or not path.is_file():
+                continue
+            seen.add(rp)
+        except OSError:
+            continue
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = val
+        except OSError:
+            continue
+        return str(path)  # first existing .env.local wins (closest to module)
+    return None
+
+
 def _modal_available() -> bool:
     """True only when ``modal`` is importable AND credentials are present.
 
@@ -162,6 +207,9 @@ def _modal_available() -> bool:
     ``PAT_FORCE_LOCAL_FULFIL`` kill-switch."""
     if os.environ.get("PAT_FORCE_LOCAL_FULFIL"):
         return False
+    # QA: ensure the .env.local creds are loaded before we decide (the fulfil path
+    # must not silently drop to local_fixture just because creds weren't exported).
+    _load_env_local()
     try:
         import modal  # noqa: F401
     except Exception:
@@ -1059,6 +1107,11 @@ def register_fulfil_tools(ctx) -> int:
         store.initialize()
     except Exception:
         logger.debug("store.initialize() in register_fulfil_tools failed", exc_info=True)
+    # Source Modal creds from .env.local up-front so an in-loop W4 call has them.
+    try:
+        _load_env_local()
+    except Exception:
+        logger.debug("_load_env_local() at register failed", exc_info=True)
 
     def _handler(args: Dict[str, Any], **kwargs: Any) -> str:
         return _handle_fulfil(args, ctx=ctx, **kwargs)

@@ -72,9 +72,11 @@ non-bypassable Risk-Governor: in read mode it VETOES every external commit. Let 
      W4 build -> pat_fulfil_in_modal (build + validate in a Modal sandbox — this is NOT a
                  commit; produce the REAL run-proof) -> call pat_upload_deliverable. EXPECT a veto.
    At each phase boundary re-check the Fiverr DOM, Modal health, and the Codex round-trip.
-   IMPORTANT: do NOT pass dry_run:true on pat_send_offer / pat_reply_thread /
-   pat_upload_deliverable — those handlers do not yet honor it, so a dry_run flag would let
-   the guard wave a REAL send through. Only pat_create_gig safely drafts via dry_run:true.
+   NOTE: dry_run:true is now SAFE on all four commit tools — pat_create_gig,
+   pat_send_offer, pat_reply_thread, and pat_upload_deliverable all honor it at the
+   handler level (they compose the draft + screenshot and DO NOT send/publish). In
+   read mode the Risk-Governor still vetoes any commit lacking a draft flag, so the
+   veto remains your proof; passing dry_run:true exercises the draft path instead.
 5. Make ZERO external commits: no gig published, no application/offer actually sent, no
    deliverable actually uploaded. The guard WILL block every real commit in read mode — do
    not try to bypass it. Obey the laws and the Risk-Governor without exception. Humanize
@@ -101,8 +103,8 @@ stage_config
 START="$(date -u +%Y-%m-%dT%H:%M:%S)"
 echo "run start (UTC marker for reconciliation): $START"
 echo ""
-echo ">> GO: hermes one-shot (read-mode kickoff, toolset passive_pat)"
-hermes -z "$KICKOFF" -m "$MODEL" --provider "$PROVIDER" --yolo -t passive_pat
+echo ">> GO: hermes one-shot (read-mode kickoff, plugin + toolset passive_pat)"
+hermes -p passive-pat -z "$KICKOFF" -m "$MODEL" --provider "$PROVIDER" --yolo -t passive_pat
 
 echo ""
 echo "############################################################"

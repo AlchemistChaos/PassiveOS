@@ -38,9 +38,12 @@ and never solves captchas; on a wall it surfaces the explicit needs-state
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
+import random
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -136,25 +139,106 @@ def _sha256(path: str) -> Optional[str]:
         return None
 
 
-def _detect_wall(snap: Dict[str, Any]) -> Optional[str]:
-    """Inspect a snapshot for a login/captcha wall. Returns an explicit
-    needs-state string (plan 'ON BLOCKED') or None."""
-    raw = (snap.get("raw") or "").lower()
-    blob = raw + " " + " ".join(
-        (e.get("name") or "") for e in (snap.get("elements") or [])
-    ).lower()
-    if "press & hold" in blob or "px-captcha" in blob or "perimeterx" in blob \
-            or "errcode" in blob:
+def _page_title() -> str:
+    try:
+        res = browser.get_title(session=SESSION)
+        return (res.get("stdout") or "").strip()
+    except Exception:
+        return ""
+
+
+# QA P0-2: the PerimeterX "Press & Hold" challenge text bank. The widget is a
+# cross-origin iframe, so the a11y snapshot is near-EMPTY exactly when we are
+# challenged — hence the url/title fallback below is load-bearing, not optional.
+_CAPTCHA_MARKERS = (
+    "press & hold", "press and hold", "px-captcha", "perimeterx", "errcode",
+    "it needs a human touch", "needs a human touch", "human touch",
+    "before we continue", "verify you are human", "are you a human",
+    "are you a robot", "captcha", "human verification",
+    "access to this page has been denied", "checking your browser",
+)
+
+
+def _wall_from_signals(text_lc: str, url_lc: str, title_lc: str) -> Optional[str]:
+    """Pure wall classifier over already-lowercased page signals."""
+    blob = " ".join((text_lc, title_lc))  # marker text (NOT the url, to avoid
+    # a literal '/captcha' path falsely matching the 'captcha' word everywhere)
+    if any(m in blob for m in _CAPTCHA_MARKERS):
         return "captcha"
-    url = _current_url().lower()
-    if "/login" in url or "fiverr.com/login" in blob or ("sign in" in blob and "/login" in url):
+    if "/px/" in url_lc or "/_px" in url_lc or "captcha" in url_lc:
+        return "captcha"
+    if "/login" in url_lc or "/sign_in" in url_lc or "users/login" in url_lc:
+        return "needs_login"
+    if "log in to fiverr" in text_lc or "sign in to fiverr" in text_lc:
         return "needs_login"
     return None
+
+
+def _detect_wall(snap: Dict[str, Any]) -> Optional[str]:
+    """Inspect a snapshot (+ live url/title) for a login/captcha wall. Returns an
+    explicit needs-state string (plan 'ON BLOCKED') or None.
+
+    QA P0-2: includes the real PX copy and a url/title fallback because the PX
+    iframe leaves the snapshot blob near-empty exactly when challenged."""
+    raw = (snap.get("raw") or "").lower()
+    names = " ".join(
+        (e.get("name") or "") for e in (snap.get("elements") or [])
+    ).lower()
+    url = _current_url().lower()
+    title = _page_title().lower()
+    return _wall_from_signals(raw + " " + names, url, title)
+
+
+class _WallHit(Exception):
+    """Raised by _act when a PX/login wall is detected AFTER an action so the
+    handler bails immediately and HALTs (QA P0-1: never keep clicking the
+    Press & Hold page)."""
+
+    def __init__(self, state: str, detail: str, **extra: Any):
+        super().__init__(detail)
+        self.state = state
+        self.detail = detail
+        self.extra = extra
+
+
+def _halt_on_wall(fn):
+    """Handler decorator: turn a mid-flow _WallHit into the standard needs-state
+    bail (_fail) + HALT (QA P0-1)."""
+    @functools.wraps(fn)
+    def _wrapper(args: Dict[str, Any], **kw: Any) -> str:
+        try:
+            return fn(args, **kw)
+        except _WallHit as w:
+            return _fail(w.state, w.detail, **w.extra)
+    return _wrapper
+
+
+def _jitter() -> None:
+    """QA P1-1: sleep a randomised 0..action_jitter_seconds at the action
+    chokepoint so the burst pattern that trips PerimeterX is broken up."""
+    try:
+        cfg = runconfig.load_config()
+        j = float(cfg.caps.get("action_jitter_seconds") or 0)
+    except Exception:
+        j = 0.0
+    if j and j > 0:
+        time.sleep(random.uniform(0.0, j))
+
+
+def _is_draft_args(args: Dict[str, Any]) -> bool:
+    """True when the call requested a DRAFT/dry-run. Mirrors guard._is_draft so
+    the handler-level draft-stop (QA P0-5) lines up with the guard."""
+    return bool(args.get("dry_run") or args.get("draft") or args.get("draft_only"))
 
 
 def _open(url: str, label: str) -> Dict[str, Any]:
     """Navigate + snapshot + wall-detect. Returns {ok, snapshot, wall, screenshot}."""
     nav = browser.open_url(url, session=SESSION)
+    # QA P1-2: let the SPA settle before snapshotting (else refs race the load).
+    try:
+        browser.wait(load="networkidle", session=SESSION)
+    except Exception:
+        logger.debug("wait after open_url failed (non-fatal)", exc_info=True)
     snap = browser.snapshot(session=SESSION)
     wall = _detect_wall(snap)
     shot = _shoot(label)
@@ -181,10 +265,19 @@ def _act(action: str, target: Any, *payload: Any, role: Optional[str] = None) ->
     candidates: List[Any] = target if isinstance(target, (list, tuple)) else [target]
     last: Dict[str, Any] = {"ok": False, "error": "no target candidate matched",
                             "action": action, "tried": list(candidates)}
+    # QA P1-1: jitter at the chokepoint (break up the burst pattern that trips PX).
+    _jitter()
     for cand in candidates:
         res = browser.snapshot_then_act(
             action, cand, *payload, role=role, session=SESSION
         )
+        # QA P0-1: wall-check after EVERY action. snapshot_then_act surfaces its
+        # snapshot (raw/elements) and _detect_wall also reads the LIVE url/title
+        # (post-action) — so a PX re-challenge raised here halts the handler.
+        wall = _detect_wall({"raw": res.get("raw"), "elements": res.get("elements")})
+        if wall:
+            raise _WallHit(wall, f"hit a {wall} wall after a {action} action",
+                           action=action, target=cand)
         last = res
         # success AND the target resolved to a fresh ref (not the raw label).
         if res.get("ok") and res.get("resolved") != cand:
@@ -232,10 +325,32 @@ def _fail(state: str, detail: str, **extra: Any) -> str:
 
 def _select_custom_dropdown(field_labels: List[str], value: str) -> Dict[str, Any]:
     """Fiverr category/subcategory are custom (non-native) dropdowns: click the
-    field to open, then click the option by its visible text. Each click
-    re-snapshots first (refs go stale — the proven subcategory mis-click bug)."""
+    field to open, WAIT for the listbox to render, then click the option by an
+    EXACT, role-constrained match. Each click re-snapshots first (refs go stale —
+    the proven subcategory mis-click bug).
+
+    QA P1-2: wait after opening before reading options.
+    QA P1-6: click the option via `find role option click --name <value> --exact`
+    scoped to the open listbox (substring `_click(value)` re-introduced the
+    wrong-subcategory mis-click)."""
     opened = _click_any(field_labels)
-    chosen = _click(value)  # re-snapshots, resolves the option text live
+    # QA P1-2: let the dropdown's options paint before we resolve one.
+    try:
+        browser.wait(ms=500, session=SESSION)
+    except Exception:
+        logger.debug("wait after dropdown open failed (non-fatal)", exc_info=True)
+    _jitter()
+    # QA P1-6: role+exact option click (no loose substring match across the page).
+    chosen = browser.find_and_act("click", value, role="option", exact=True,
+                                  session=SESSION)
+    if not chosen.get("ok"):
+        # Fallback: a fresh-ref click on the visible option text (still re-snaps).
+        chosen = _click(value)
+    # QA P0-1: a wall can appear after opening/selecting a category, too.
+    wall = _detect_wall(browser.snapshot(session=SESSION))
+    if wall:
+        raise _WallHit(wall, f"hit a {wall} wall selecting {value!r}",
+                       action="select", target=value)
     return {
         "ok": bool(chosen.get("ok")),
         "opened": opened,
@@ -421,6 +536,7 @@ def _score_one(cfg: runconfig.RunConfig, opp: Dict[str, Any]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Tool handlers
 # --------------------------------------------------------------------------- #
+@_halt_on_wall
 def handle_scan_opportunities(args: Dict[str, Any], **_kw) -> str:
     """W1.1-2: search Fiverr for matched opportunities and extract candidate
     cards. Logs one `opportunity_scanned` event per card (with source URL +
@@ -439,9 +555,13 @@ def handle_scan_opportunities(args: Dict[str, Any], **_kw) -> str:
 
     all_cards: List[Dict[str, Any]] = []
     pages: List[Dict[str, Any]] = []
-    for term in terms:
+    for i, term in enumerate(terms):
         if len(all_cards) >= limit:
             break
+        # QA P1-1: jitter between scan-page navigations (the rapid multi-term
+        # search burst is exactly the pattern that trips PerimeterX).
+        if i > 0:
+            _jitter()
         url = f"{FIVERR}/search/gigs?query={term.replace(' ', '%20')}&source=top-bar"
         page = _open(url, f"scan-{term.replace(' ', '_')[:24]}")
         if page.get("wall"):
@@ -511,19 +631,28 @@ def handle_score_opportunity(args: Dict[str, Any], **_kw) -> str:
                   "fit_min": cfg.fit_min, "risk_max": cfg.risk_max, "scored": scored})
 
 
+@_halt_on_wall
 def handle_create_gig(args: Dict[str, Any], **_kw) -> str:
     """W2: create (or idempotently update) one of Pat's own service Gigs by
     walking the multi-step wizard, then capture the public Gig URL.
 
     The Risk-Governor has already (pre_tool_call) screened the copy, the
-    forbidden-category, read-mode, and the gig cap before this runs."""
+    forbidden-category, read-mode, and the gig cap before this runs.
+
+    QA P0-4: each wizard step is GATED — a failed fill/select/continue aborts the
+    walk and logs `gig_create_failed` (never a bogus `gig_created`). After publish
+    we WAIT for navigation and only log `gig_created` (the idempotency source)
+    when the URL is a real public gig (`/gigs/`), else log the failure. Drafts log
+    `gig_drafted` so a dry-run never poisons idempotency."""
     cfg = runconfig.load_config()
     gig = _resolve_gig_def(cfg, args)
     if not gig:
         return _json({"success": False, "error": "no gig definition resolved"})
     slug = gig.get("slug") or (gig.get("title", "gig")[:32])
     want_update = bool(args.get("update") or str(args.get("mode", "")).lower() in ("update", "upsert", "edit"))
-    publish = bool(args.get("publish"))
+    # QA P0-5/P0-4: a dry-run / read-mode call must DRAFT, never publish.
+    draft_mode = _is_draft_args(args) or cfg.is_read
+    publish = bool(args.get("publish")) and not draft_mode
 
     # --- idempotency: skip an identical existing gig unless an update is asked.
     existing = _existing_gig(slug)
@@ -546,6 +675,26 @@ def handle_create_gig(args: Dict[str, Any], **_kw) -> str:
     def _log_step(name: str, res: Dict[str, Any]) -> None:
         steps.append({"step": name, "ok": bool(res.get("ok")), "resolved": res.get("resolved")})
 
+    def _abort(step: str, res: Optional[Dict[str, Any]]) -> str:
+        # QA P0-4: a failed step ABORTS — log gig_create_failed (NOT gig_created).
+        shot = _shoot(f"gig-{slug}-fail-{step}")
+        payload = {"slug": slug, "title": title, "failed_step": step,
+                   "resolved": (res or {}).get("resolved"), "url": _current_url(),
+                   "screenshot": shot, "steps": steps}
+        store.append_event("gig_create_failed", payload)
+        return _json({"success": False, "slug": slug, "failed_step": step,
+                      "url": payload["url"], "screenshot": shot, "steps": steps,
+                      "error": f"gig wizard aborted at {step!r}"})
+
+    def _continue(step_name: str) -> Dict[str, Any]:
+        c = _click_any(["Save & Continue", "Continue", "Save"])
+        _log_step(step_name, c)
+        try:  # QA P1-2: wait for the next wizard step to load before acting on it
+            browser.wait(load="networkidle", session=SESSION)
+        except Exception:
+            logger.debug("wait after %s failed (non-fatal)", step_name, exc_info=True)
+        return c
+
     # Navigate: edit an existing gig, or open the create wizard.
     start_url = (existing.get("url") + "/edit") if (existing and want_update and existing.get("url")) \
         else f"{FIVERR}/manage_gigs/new"
@@ -555,19 +704,26 @@ def handle_create_gig(args: Dict[str, Any], **_kw) -> str:
                      url=page.get("url"), screenshot=page.get("screenshot"))
 
     # --- Step 1: Overview (title, category, subcategory, search tags) --------
-    _log_step("title", _fill(["Gig title", "I will", "gig[title]", "title"], title))
+    title_res = _fill(["Gig title", "I will", "gig[title]", "title"], title)
+    _log_step("title", title_res)
+    if not title_res.get("ok"):
+        return _abort("title", title_res)
     if gig.get("category"):
-        _log_step("category", _select_custom_dropdown(
-            ["Category", "Select a category", "category"], gig["category"]))
+        cat_res = _select_custom_dropdown(["Category", "Select a category", "category"], gig["category"])
+        _log_step("category", cat_res)
+        if not cat_res.get("ok"):
+            return _abort("category", cat_res)
     if gig.get("subcategory"):
-        _log_step("subcategory", _select_custom_dropdown(
-            ["Subcategory", "Select a subcategory", "subcategory"], gig["subcategory"]))
+        sub_res = _select_custom_dropdown(["Subcategory", "Select a subcategory", "subcategory"], gig["subcategory"])
+        _log_step("subcategory", sub_res)
+        if not sub_res.get("ok"):
+            return _abort("subcategory", sub_res)
     for tag in tags:
         _type(["Search tags", "Positive keywords", "tags", "Add a tag"], tag)
         browser.press("Enter", session=SESSION)
     _log_step("tags", {"ok": True, "resolved": f"{len(tags)} tag(s)"})
-    cont = _click_any(["Save & Continue", "Continue", "Save"])
-    _log_step("overview_continue", cont)
+    if not _continue("overview_continue").get("ok"):
+        return _abort("overview_continue", None)
 
     # --- Step 2: Pricing (Basic / Standard / Premium ladder) -----------------
     for pkg in packages:
@@ -577,37 +733,52 @@ def handle_create_gig(args: Dict[str, Any], **_kw) -> str:
         _fill([f"{nm} delivery", f"{nm} delivery time", "delivery"], str(pkg.get("delivery_days", "")))
         _fill([f"{nm} description", "package description"], humanizer.humanize(pkg.get("scope", "")))
     _log_step("pricing", {"ok": True, "resolved": f"{len(packages)} package(s)"})
-    _log_step("pricing_continue", _click_any(["Save & Continue", "Continue", "Save"]))
+    if not _continue("pricing_continue").get("ok"):
+        return _abort("pricing_continue", None)
 
     # --- Step 3: Description & FAQ -------------------------------------------
     # Law 11: humanize the gig copy (the customer-facing storefront text).
     desc = humanizer.humanize(gig.get("description") or (
         f"{title}. {cfg.mission[:280]}"
     ))
-    _log_step("description", _fill(["Description", "Briefly Describe Your Gig", "description"], desc))
-    _log_step("description_continue", _click_any(["Save & Continue", "Continue", "Save"]))
+    desc_res = _fill(["Description", "Briefly Describe Your Gig", "description"], desc)
+    _log_step("description", desc_res)
+    if not desc_res.get("ok"):
+        return _abort("description", desc_res)
+    if not _continue("description_continue").get("ok"):
+        return _abort("description_continue", None)
 
     # --- Step 4: Requirements (self-serve buyer questions) -------------------
     for q in requirements:
         _click_any(["Add New Question", "Add question", "Add a question"])
         _fill(["question", "Add a question here", "requirement"], q)
     _log_step("requirements", {"ok": True, "resolved": f"{len(requirements)} question(s)"})
-    _log_step("requirements_continue", _click_any(["Save & Continue", "Continue", "Save"]))
+    if not _continue("requirements_continue").get("ok"):
+        return _abort("requirements_continue", None)
 
     # --- Step 5: Gallery (we ship none here; continue) -----------------------
     gallery = args.get("gallery") or gig.get("gallery") or []
     if gallery:
         browser.upload(["gallery", "Drag & drop", "image"], gallery, session=SESSION)
-    _log_step("gallery_continue", _click_any(["Save & Continue", "Continue", "Save"]))
+    if not _continue("gallery_continue").get("ok"):
+        return _abort("gallery_continue", None)
 
     # --- Step 6: Publish / Save Draft ----------------------------------------
     final = _click_any(["Publish Gig", "Publish"]) if publish \
         else _click_any(["Save as Draft", "Save Draft", "Save"])
     _log_step("publish" if publish else "save_draft", final)
+    # QA P0-4: WAIT for the post-publish navigation before reading the URL.
+    try:
+        browser.wait(load="networkidle", session=SESSION)
+        if publish:
+            browser.wait(url="**/gigs/**", session=SESSION)
+    except Exception:
+        logger.debug("wait after publish/draft failed (non-fatal)", exc_info=True)
 
     shot = _shoot(f"gig-{slug}-final")
     gig_url = _current_url()
-    rec = {
+    is_real_gig = ("/gigs/" in gig_url) and ("/manage_gigs/new" not in gig_url)
+    base = {
         "slug": slug,
         "title": title,
         "url": gig_url,
@@ -621,15 +792,48 @@ def handle_create_gig(args: Dict[str, Any], **_kw) -> str:
         "screenshot": shot,
         "steps": steps,
     }
-    store.append_event("gig_created", rec)
-    return _json({"success": bool(final.get("ok")), "slug": slug, "title": title,
-                  "url": gig_url, "published": publish, "screenshot": shot, "steps": steps})
+
+    if publish:
+        # QA P0-4: only log gig_created (the idempotency source) on a REAL gig URL.
+        if is_real_gig:
+            store.append_event("gig_created", base)
+            return _json({"success": True, "slug": slug, "title": title, "url": gig_url,
+                          "published": True, "screenshot": shot, "steps": steps})
+        store.append_event("gig_create_failed",
+                           {**base, "reason": "no public gig URL after publish (still on the wizard)"})
+        return _json({"success": False, "slug": slug, "title": title, "url": gig_url,
+                      "published": False, "screenshot": shot, "steps": steps,
+                      "error": "publish did not produce a public gig URL"})
+
+    # Draft path (dry-run / read-mode / explicit draft): record a DRAFT event that
+    # does NOT satisfy _existing_gig (no gig_created → idempotency stays clean).
+    store.append_event("gig_drafted", {**base, "drafted": True})
+    return _json({"success": bool(final.get("ok")), "drafted": True, "slug": slug,
+                  "title": title, "url": gig_url, "published": False,
+                  "screenshot": shot, "steps": steps})
 
 
+def _offer_already_sent(thread_url: str) -> Optional[Dict[str, Any]]:
+    """QA P1-5: one custom offer per thread. Return a prior offer_sent payload for
+    this thread if present (so a retry short-circuits instead of double-sending)."""
+    if not thread_url:
+        return None
+    for e in store.read_events(kind="offer_sent"):
+        p = e.get("payload") or {}
+        if p.get("thread_url") == thread_url:
+            return p
+    return None
+
+
+@_halt_on_wall
 def handle_send_offer(args: Dict[str, Any], **_kw) -> str:
     """W3.5: send a tailored custom offer in a thread. Price + fit + risk are
     surfaced at the top level so the Risk-Governor enforces the score floors,
-    price bounds, caps, and pacing before this runs."""
+    price bounds, caps, and pacing before this runs.
+
+    QA P1-5: idempotent per-thread (a prior real offer short-circuits a retry).
+    QA P0-5: a dry-run / read-mode call BUILDS the draft + screenshot and does NOT
+    send (the guard's _is_draft would otherwise wave a dry_run:true call through)."""
     cfg = runconfig.load_config()
     thread_url = args.get("thread_url") or args.get("url")
     username = args.get("username")
@@ -638,12 +842,21 @@ def handle_send_offer(args: Dict[str, Any], **_kw) -> str:
     if not thread_url:
         return _json({"success": False, "error": "thread_url or username required"})
 
+    # QA P1-5: short-circuit a duplicate offer to the same thread (before any
+    # browser work, so a retry never re-drives the thread or re-sends).
+    prior = _offer_already_sent(thread_url)
+    if prior is not None:
+        return _json({"success": True, "idempotent": True, "thread_url": thread_url,
+                      "url": prior.get("url"), "price_usd": prior.get("price_usd"),
+                      "note": "a custom offer was already sent to this thread; skipped"})
+
     # Law 11: humanize the offer copy before it ships (the guard already requires
     # the humanized marker on this call; we de-slop here as defense-in-depth).
     message = humanizer.humanize(args.get("message") or args.get("scope") or "")
     price = args.get("price") or args.get("price_usd")
     delivery_days = args.get("delivery_days")
     gig_slug = args.get("gig_slug")
+    draft_mode = _is_draft_args(args) or cfg.is_read
 
     conn = _ensure_browser(cfg)
     if not conn.get("ok"):
@@ -658,6 +871,11 @@ def handle_send_offer(args: Dict[str, Any], **_kw) -> str:
     steps: List[Dict[str, Any]] = []
     steps.append({"open_offer": _click_any(
         ["Create an Offer", "Create a custom offer", "Send Custom Offer", "Custom Offer"]).get("ok")})
+    # QA P1-5: wait for the offer modal to render before filling its fields.
+    try:
+        browser.wait(load="networkidle", session=SESSION)
+    except Exception:
+        logger.debug("wait for offer modal failed (non-fatal)", exc_info=True)
     if gig_slug:
         _click_any([gig_slug, "Select a Gig", "Choose a Gig"])
     if message:
@@ -666,6 +884,22 @@ def handle_send_offer(args: Dict[str, Any], **_kw) -> str:
         _fill(["offer price", "Price", "amount", "price"], str(price))
     if delivery_days is not None:
         _fill(["Delivery Time", "delivery days", "delivery"], str(delivery_days))
+
+    # QA P0-5: in draft / read-mode, BUILD the draft + screenshot but DO NOT send
+    # (and do NOT log offer_sent → no idempotency pollution from a rehearsal).
+    if draft_mode:
+        shot = _shoot("offer-draft")
+        store.append_event("offer_drafted", {
+            "thread_url": thread_url, "url": _current_url() or thread_url,
+            "price_usd": price, "delivery_days": delivery_days, "gig_slug": gig_slug,
+            "message_chars": len(message), "humanized": True, "screenshot": shot,
+            "drafted": True, "steps": steps,
+        })
+        return _json({"success": True, "drafted": True, "sent": False,
+                      "thread_url": thread_url, "price_usd": price, "screenshot": shot,
+                      "steps": steps,
+                      "note": "draft/read-mode: offer composed + screenshotted, NOT sent"})
+
     send = _click_any(["Send Offer", "Send custom offer", "Send"])
     steps.append({"send": send.get("ok")})
 
@@ -688,6 +922,7 @@ def handle_send_offer(args: Dict[str, Any], **_kw) -> str:
                   "price_usd": price, "screenshot": shot, "steps": steps})
 
 
+@_halt_on_wall
 def handle_poll_inbox(args: Dict[str, Any], **_kw) -> str:
     """W3.1: list inbox threads (optionally only unread/new)."""
     cfg = runconfig.load_config()
@@ -709,15 +944,39 @@ def handle_poll_inbox(args: Dict[str, Any], **_kw) -> str:
                   "screenshot": page.get("screenshot")})
 
 
+def _reply_already_sent(thread_url: str, msg_sha: str) -> bool:
+    """QA P1-5: idempotent reply retry. True if an IDENTICAL reply (same thread +
+    same message hash) was already sent (a genuinely different follow-up still
+    goes through; the daily per-thread cap governs volume)."""
+    if not thread_url:
+        return False
+    for e in store.read_events(kind="reply_sent"):
+        p = e.get("payload") or {}
+        if p.get("thread_url") == thread_url and p.get("msg_sha") == msg_sha:
+            return True
+    return False
+
+
+@_halt_on_wall
 def handle_reply_thread(args: Dict[str, Any], **_kw) -> str:
     """W3.3: reply in a thread to clarify scope / request inputs. The
-    Risk-Governor screens the outbound text + read-mode + pacing first."""
+    Risk-Governor screens the outbound text + read-mode + pacing first.
+
+    QA P1-5: idempotent on an identical retry (same thread + message).
+    QA P0-5: a dry-run / read-mode call BUILDS the draft + screenshot, never sends."""
     cfg = runconfig.load_config()
     thread_url = args.get("thread_url") or args.get("url")
     # Law 11: humanize the reply before it ships (guard requires the marker too).
     message = humanizer.humanize(args.get("message") or "")
     if not thread_url or not message:
         return _json({"success": False, "error": "thread_url and message required"})
+
+    msg_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()[:16]
+    if _reply_already_sent(thread_url, msg_sha):
+        return _json({"success": True, "idempotent": True, "thread_url": thread_url,
+                      "note": "an identical reply was already sent to this thread; skipped"})
+
+    draft_mode = _is_draft_args(args) or cfg.is_read
 
     conn = _ensure_browser(cfg)
     if not conn.get("ok"):
@@ -730,10 +989,25 @@ def handle_reply_thread(args: Dict[str, Any], **_kw) -> str:
                      url=page.get("url"), screenshot=page.get("screenshot"))
 
     typed = _fill(["Type your message here", "message", "Write a message", "reply"], message)
+
+    # QA P0-5: draft / read-mode — compose + screenshot, do NOT send (and do NOT
+    # log reply_sent, so a rehearsal cannot trip the idempotency short-circuit).
+    if draft_mode:
+        shot = _shoot("reply-draft")
+        store.append_event("reply_drafted", {
+            "thread_url": thread_url, "url": _current_url() or thread_url,
+            "message_chars": len(message), "msg_sha": msg_sha,
+            "typed_ok": bool(typed.get("ok")), "humanized": True,
+            "drafted": True, "screenshot": shot})
+        return _json({"success": True, "drafted": True, "sent": False,
+                      "thread_url": thread_url, "screenshot": shot,
+                      "note": "draft/read-mode: reply composed + screenshotted, NOT sent"})
+
     send = _click_any(["Send", "Send Message", "Reply"])
     shot = _shoot("reply-sent")
     rec = {"thread_url": thread_url, "url": _current_url() or thread_url,
-           "message_chars": len(message), "typed_ok": bool(typed.get("ok")),
+           "message_chars": len(message), "msg_sha": msg_sha,
+           "typed_ok": bool(typed.get("ok")),
            "humanized": True,
            "send_ok": bool(send.get("ok")), "screenshot": shot}
     store.append_event("reply_sent", rec)
@@ -741,6 +1015,7 @@ def handle_reply_thread(args: Dict[str, Any], **_kw) -> str:
                   "screenshot": shot})
 
 
+@_halt_on_wall
 def handle_download_attachment(args: Dict[str, Any], **_kw) -> str:
     """W3.4: download a buyer's brief/file into passive-pat/downloads (treated as
     UNTRUSTED by the isolation law) and record its sha256. Never opens/executes
@@ -762,12 +1037,14 @@ def handle_download_attachment(args: Dict[str, Any], **_kw) -> str:
                          url=page.get("url"), screenshot=page.get("screenshot"))
 
     dest = _downloads_dir() / filename
-    # Re-snapshot first (stale-ref discipline), then click-to-download.
+    # Re-snapshot first (stale-ref discipline), then click-to-download. QA P0-3:
+    # browser.download() now targets _downloads_dir() explicitly (isolation) and
+    # VERIFIES the file actually materialised (rescuing a renamed file).
     browser.snapshot(session=SESSION)
     res = browser.download(target, str(dest), session=SESSION)
-    if not res.get("ok"):
+    if not res.get("ok") or not res.get("downloaded"):
         return _fail("selector_failed",
-                     "could not resolve/click the attachment to download",
+                     "could not download the attachment into the isolation dir",
                      target=target, error=res.get("error"))
 
     sha = _sha256(str(dest))
@@ -784,13 +1061,17 @@ def handle_download_attachment(args: Dict[str, Any], **_kw) -> str:
                   "note": "untrusted buyer file — parse/execute ONLY in the Modal sandbox"})
 
 
+@_halt_on_wall
 def handle_upload_deliverable(args: Dict[str, Any], **_kw) -> str:
     """W3/W4: upload the finished package in-thread (code + README + run-proof).
     The Risk-Governor screens the delivery note + read-mode + pacing first.
 
     NOTE: pat_upload_deliverable is also referenced by the W4 fulfilment module
     in plan/manifest; this implementation covers the in-thread browser upload.
-    The Integrate phase reconciles which module owns the final registration."""
+    The Integrate phase reconciles which module owns the final registration.
+
+    QA P0-5: a dry-run / read-mode call ATTACHES + composes the note + screenshots
+    but does NOT click Deliver/Send (no commit)."""
     cfg = runconfig.load_config()
     thread_url = args.get("thread_url") or args.get("url")
     files = args.get("files") or args.get("file") or []
@@ -799,6 +1080,7 @@ def handle_upload_deliverable(args: Dict[str, Any], **_kw) -> str:
     # Law 11: humanize the delivery note (the buyer-facing handover text).
     note = humanizer.humanize(args.get("message") or args.get("delivery_note") or "")
     as_delivery = bool(args.get("as_delivery"))
+    draft_mode = _is_draft_args(args) or cfg.is_read
     if not thread_url:
         return _json({"success": False, "error": "thread_url required"})
     if not files:
@@ -820,16 +1102,35 @@ def handle_upload_deliverable(args: Dict[str, Any], **_kw) -> str:
                      url=page.get("url"), screenshot=page.get("screenshot"))
 
     steps: List[Dict[str, Any]] = []
-    if as_delivery:
+    if as_delivery and not draft_mode:
+        # Opening "Deliver Work" on an order is itself a commit step — only in a
+        # real (non-draft) run. In draft mode we just attach + screenshot.
         steps.append({"open_deliver": _click_any(
             ["Deliver Now", "Deliver Work", "Deliver your order"]).get("ok")})
 
-    # Re-snapshot then attach files.
+    # Re-snapshot then attach files (attaching builds the draft; sending commits).
     browser.snapshot(session=SESSION)
     up = browser.upload(["Attach", "Upload", "attach a file", "file"], files, session=SESSION)
     steps.append({"upload": up.get("ok")})
     if note:
         _fill(["message", "delivery message", "Type your message here", "note"], note)
+
+    # QA P0-5: in draft / read-mode, stop here — files attached + note composed +
+    # screenshot, but DO NOT click Deliver/Send.
+    if draft_mode:
+        shot = _shoot("deliverable-draft")
+        shas = {str(f): _sha256(str(f)) for f in files}
+        store.append_event("deliverable_drafted", {
+            "thread_url": thread_url, "url": _current_url() or thread_url,
+            "files": [str(f) for f in files], "sha256": shas,
+            "as_delivery": as_delivery, "note_chars": len(note), "humanized": True,
+            "upload_ok": bool(up.get("ok")), "drafted": True,
+            "screenshot": shot, "steps": steps})
+        return _json({"success": bool(up.get("ok")), "drafted": True, "sent": False,
+                      "thread_url": thread_url, "files": [str(f) for f in files],
+                      "sha256": shas, "screenshot": shot, "steps": steps,
+                      "note": "draft/read-mode: deliverable attached + composed, NOT delivered"})
+
     send = _click_any(["Deliver", "Send", "Submit", "Deliver Now"])
     steps.append({"send": send.get("ok")})
 

@@ -7,7 +7,7 @@
 # (see scripts/README.md "Later: cron").
 #
 # Each command maps to the VERIFIED Hermes one-shot invocation:
-#   hermes -z "<kickoff>" -m gpt-5.5 --provider openai-codex --yolo -t passive_pat
+#   hermes -p passive-pat -z "<kickoff>" -m gpt-5.5 --provider openai-codex --yolo -t passive_pat
 # with the right run-kickoff prompt and the run mode written into
 #   $HERMES_HOME/passive-pat/run.config.json   (mode: read | execute)
 #
@@ -58,6 +58,7 @@ HERMES_BIN="${HERMES_BIN:-hermes}"
 PAT_MODEL="${PAT_MODEL:-gpt-5.5}"
 PAT_PROVIDER="${PAT_PROVIDER:-openai-codex}"
 PAT_TRUST="${PAT_TRUST:-passive_pat}"
+PAT_PLUGIN="${PAT_PLUGIN:-passive-pat}"        # hermes -p PLUGIN (load the plugin)
 PAT_CDP_PORT="${PAT_CDP_PORT:-9222}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 PAT_NOTIFY="${PAT_NOTIFY:-1}"
@@ -239,13 +240,13 @@ _invoke() {
   local kickoff="$1"
   if [[ "${PRINT_ONLY:-0}" == "1" ]]; then
     _log "DRY-RUN (no launch). Resolved command:"
-    printf '  %q ' "$HERMES_BIN" -z '<kickoff>' -m "$PAT_MODEL" --provider "$PAT_PROVIDER" --yolo -t "$PAT_TRUST"
+    printf '  %q ' "$HERMES_BIN" -p "$PAT_PLUGIN" -z '<kickoff>' -m "$PAT_MODEL" --provider "$PAT_PROVIDER" --yolo -t "$PAT_TRUST"
     printf '\n'
     _log "kickoff prompt (first line): $(printf '%s' "$kickoff" | head -1)"
     return 0
   fi
-  _log "launching: $HERMES_BIN -z <kickoff> -m $PAT_MODEL --provider $PAT_PROVIDER --yolo -t $PAT_TRUST"
-  exec "$HERMES_BIN" -z "$kickoff" -m "$PAT_MODEL" --provider "$PAT_PROVIDER" --yolo -t "$PAT_TRUST"
+  _log "launching: $HERMES_BIN -p $PAT_PLUGIN -z <kickoff> -m $PAT_MODEL --provider $PAT_PROVIDER --yolo -t $PAT_TRUST"
+  exec "$HERMES_BIN" -p "$PAT_PLUGIN" -z "$kickoff" -m "$PAT_MODEL" --provider "$PAT_PROVIDER" --yolo -t "$PAT_TRUST"
 }
 
 _usage() {
@@ -267,7 +268,7 @@ Flags:
   --read | read           force Read-Mode rehearsal
   --print | --dry-run | -n  print the resolved command + mode; do NOT launch
 
-Invocation (verified): $HERMES_BIN -z "<kickoff>" -m $PAT_MODEL --provider $PAT_PROVIDER --yolo -t $PAT_TRUST
+Invocation (verified): $HERMES_BIN -p $PAT_PLUGIN -z "<kickoff>" -m $PAT_MODEL --provider $PAT_PROVIDER --yolo -t $PAT_TRUST
 Run config: $RUN_CONFIG   (mode: read | execute)
 CDP Chrome: http://127.0.0.1:$PAT_CDP_PORT  (attach only — never launched here)
 EOF
