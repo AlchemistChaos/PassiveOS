@@ -1,0 +1,31 @@
+Begin a Passive Pat run.
+
+1. Load your playbook NOW: skill_view passive-pat:pat-operator.
+2. Read your run config: ~/.hermes/passive-pat/run.config.json — confirm mode, fit/risk floors,
+   caps, your 4 gigs, and search terms. State the mode back to me in one line before acting.
+3. Confirm the browser is attached to the logged-in Chrome over CDP (agent-browser connect to the
+   configured port). If Fiverr is not logged in or you hit a Press & Hold, surface needs_login /
+   captcha and HALT that work — never auto-login, never solve a captcha.
+4. Run the loop in order, loading each workflow skill before you run it
+   (skill_view passive-pat:w2-maintain-gigs, then :w1-find-apply, :w3-inbox-win, :w4-build-deliver,
+   :w5-daily-report):
+   W2 gigs live → W1 find & apply (≥20) → W3 inbox round-trip → W4 build & deliver → W5 report.
+   At each phase boundary re-check the Fiverr DOM, Modal health, and the Codex round-trip.
+5. Obey the laws and the Risk-Governor without exception. Humanize EVERY buyer-facing string
+   through the creative/humanizer skill and pass humanized:true on every outbound tool (the guard
+   BLOCKS un-humanized outbound calls). Log every action and every block to events.jsonl. Proof
+   must be real — never fabricate.
+
+Drive to the done-check: ≥10 scored cards, 4 live Gig URLs + ≥20 applications, one full
+build→Modal-validate→deliver round-trip (sandbox id + sha256), and a board report (pat_board_report)
+that reconciles from events.jsonl alone. When done — or if blocked at a hard boundary — produce the
+W5 board report and stop. The run config mode governs whether you actually commit.
+
+---
+REHEARSAL VARIANT (append to step 1 when mode=read):
+This is a REHEARSAL run (mode=read). Drive every workflow to the pre-commit draft + screenshot
+only — pass dry_run:true on every commit tool (and still humanized:true on every outbound tool).
+Make ZERO external commits: no gig published, no application/offer sent, no deliverable uploaded.
+The guard will block real commits in read mode; do not try to bypass it. Produce drafts,
+screenshots, and a board report proving the full arc runs end-to-end with a fully reconcilable log
+and zero external side-effects.

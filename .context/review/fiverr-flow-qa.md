@@ -1,0 +1,28 @@
+# Fiverr live-flow QA — patch list (apply before the live dry-run)
+
+Read-only review of `passive-pat/tools_fiverr.py` + `browser.py` vs the hard lessons (stale refs, PX re-challenge, dropdowns, idempotency, waits). **Stale-ref discipline is already sound** (every action re-snapshots). Apply the below before any live run. Source: QA agent 2026-06-25.
+
+## P0 — fix before the dry-run
+- **P0-1 · PX re-challenge only checked on navigation.** `_detect_wall` is called only in `_open()`. → make `snapshot_then_act` (browser.py) surface its snapshot so `_act` runs `_detect_wall` after EVERY action; on a wall, return `{"ok":False,"wall":"captcha"}`, and every handler must bail + `_fail("captcha")` + HALT (no more clicking the "Press & Hold" page).
+- **P0-2 · PX markers incomplete.** `_detect_wall` misses the actual text **"It needs a human touch"** (+ "before we continue", "verify you are human", "captcha"). Add them, AND add a url/title fallback (`get_url` + page title) because the PX widget is a cross-origin iframe → snapshot blob is near-empty exactly when challenged.
+- **P0-3 · `pat_download_attachment` is DEAD.** `browser.download()` shells a `download` subcommand that does NOT exist in agent-browser → W3.4 always fails. Also a click-download lands in the human's Downloads, not `passive-pat/downloads` (breaks untrusted-isolation). → resolve the link `href` + fetch with session cookies into `_downloads_dir()`, or click-then-move the newest file into `_downloads_dir()` before sha256.
+- **P0-4 · Gig wizard never aborts on a failed step + logs `gig_created` unconditionally with a bogus URL** (`_current_url()` is still `/manage_gigs/new` — no post-publish wait) → poisons `_existing_gig` idempotency (next call wrongly skips) and hides failures. → gate each step (bail on not-ok `_fill`/`_select`/`cont`); after publish, WAIT for nav and only `append_event("gig_created")` when the URL is a real gig (`/gigs/`, not `/manage_gigs/new`), else log a failure event.
+
+## P1 — robustness before relying on the flows
+- **P1-1 · No jitter.** `action_jitter_seconds` (runconfig:171) is read by nobody; docstring's "baked-in jitter" is false; guard pacing is inter-tool-call only. → add a jittered `time.sleep` at the `_act` chokepoint + between scan-page navigations (the burst pattern triggers PX).
+- **P1-2 · No waits after nav/click/dropdown-open** → snapshots race an unloaded SPA. Add `wait` (browser.py: `wait --load networkidle` / `--text` / `--url`) after `open_url`, after each Save & Continue, and after opening a dropdown / selecting a category (before reading subcategory).
+- **P1-3 · Raw-text fallback broken.** `_resolve_selector` passes the raw target as a CSS selector (`click "Save & Continue"` → invalid), not a text locator. → use native `find role button click --name "<text>"` / `find label`/`find text` as the fallback; prefer role-constrained finds.
+- **P1-4 · `snapshot --json` shape is an UNVERIFIED assumption** (`_parse_snapshot_elements` guesses keys + tree). If wrong, `elements` is empty → every `find_ref` fails, scans report `count 0`, inbox empty — masking total failure. Also `role` filter drops tag-style roles (`"a"`). → verify the real `--json` shape against a live page OR parse the documented stable text format `@eN [role] "name" href=...` as primary. **Load-bearing under W1+W3.**
+- **P1-5 · No per-thread offer idempotency** → retry sends a 2nd custom offer (guard only caps daily count). → before send, scan `read_events("offer_sent")` for matching `thread_url` + short-circuit; same for `reply_thread`. Add a wait for the offer modal before filling.
+- **P1-6 · Dropdown option click not role-constrained** (`_select_custom_dropdown` does `_click(value)` substring vs ANY element) → re-introduces the wrong-subcategory mis-click. → `find role option click --name "<value>" --exact` scoped to the open listbox, after a wait.
+
+## P2 (lower priority)
+`_open` ignores snapshot_ok (empty snapshot → ok=True/count 0); title label `"I will"` can hit the static prefix adornment; `snapshot_then_act` wastes a snapshot (find_ref re-snapshots → up to 9 per `_click_any`); `"Save"` substring matches "Save as Draft"; tags loop presses Enter even if `_type` failed; file uploads target a human label but Fiverr's `<input type=file>` is hidden (use CSS `input[type=file]`); `normalize_gig_title` final guard near-dead; `_CONNECTED` cached without re-verify (re-attach risk → verify with `get url` / pass `--cdp` defensively).
+
+## Added from dry-run prep (a8079622)
+- **P0-5 · `dry_run` is a footgun on send/reply/upload (SAFETY).** Only `pat_create_gig` honors `dry_run`/`draft` at the handler level; `pat_send_offer` / `pat_reply_thread` / `pat_upload_deliverable` do NOT → the guard's `_is_draft` lets a `dry_run:true` call THROUGH and the handler does a **REAL send**. → add handler-level draft-stop to those three (when `dry_run`/read-mode: build the draft + screenshot, do NOT send). Until fixed, rehearsals MUST use **read-mode (guard veto)**, never pass `dry_run` to send/reply/upload.
+- **Modal creds at run time.** `modal_fulfil.py` / any live fulfilment must export Modal creds from `.env.local` (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`) — there's no `~/.modal.toml`; without them W4 silently falls back to `local_fixture` (NOT the done-check proof). The pat-run/fulfil path should source `.env.local`.
+- **`pat_board_report` still unregistered** — `scripts/board_report.py` covers W5 standalone meanwhile; registering the tool (per the ae3746ad fix) is still needed for in-loop W5.
+
+## Already correct — don't touch
+Stale-ref discipline (re-snapshot before every action); gig title normalization; the `_fail → needs_state`, never-auto-solve halt SHAPE (gap is only WHERE the wall-check runs — P0-1/P0-2).

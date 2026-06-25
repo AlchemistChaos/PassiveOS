@@ -1,0 +1,31 @@
+name: passive-pat
+version: 0.1.0
+kind: standalone
+author: PassiveOS
+description: >-
+  Autonomous Fiverr gig operator built on Hermes. Codex is the reasoning brain
+  (selected by config via the openai-codex provider); Pat registers pat_* tools,
+  a non-bypassable pre_tool_call Risk-Governor, a post_tool_call event mirror,
+  and the W1-W5 workflow skills. Authenticated Fiverr actions run on a local,
+  human-logged-in Chrome over CDP (agent-browser); AI-generated automations are
+  built and validated in an ephemeral Modal sandbox.
+
+# Informational only: actual registration happens in register(ctx).
+provides_tools:
+  # Fiverr operator tools (W1-W3) — registered by register_fiverr_tools(ctx)
+  - pat_scan_opportunities
+  - pat_score_opportunity
+  - pat_create_gig
+  - pat_send_offer
+  - pat_poll_inbox
+  - pat_reply_thread
+  - pat_download_attachment
+  # Fulfilment tools (W4) — registered by register_fulfil_tools(ctx)
+  - pat_fulfil_in_modal
+  - pat_upload_deliverable
+  # Reporting (W5)
+  - pat_board_report
+
+provides_hooks:
+  - pre_tool_call    # guard.risk_governor — non-bypassable autonomy law
+  - post_tool_call   # guard.mirror — append-only event log of every call
