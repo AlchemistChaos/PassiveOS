@@ -426,6 +426,11 @@ class ModalRunner:
             "image": self.image,
             "app": self.app,
             "timeout": int(timeout),
+            # Keep the sandbox alive across the demo's dramatic pauses. Without an
+            # explicit idle_timeout, Modal's default idle-reclaim can shut the sandbox
+            # down between commands (seen as "Sandbox has already shut down" mid-run).
+            # Match idle_timeout to the lifetime so it never idle-reclaims early.
+            "idle_timeout": int(timeout),
         }
         if secret_name:
             create_kwargs["secrets"] = [modal.Secret.from_name(secret_name)]

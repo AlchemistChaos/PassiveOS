@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#
+# go-get-clients — Passive Pat hackathon DEMO launcher.
+#
+# Say (or type) "go get me clients" → run this. It opens a TWO-PANE live view:
+#
+#   LEFT  : Pat / Hermes agent (the brain) — takes a seeded client brief, reasons,
+#           hands the build off, and receives the validated automation back.
+#   RIGHT : a REAL ephemeral Modal sandbox doing the work, streamed live
+#           (sb-… up → toolchain → staging → install → run rows_in=6 → rows_out=4
+#            → ✓ validated → hash-verified artifact sha256).
+#
+# The Modal work is REAL (real sandbox, real run, real run-proof). The client
+# brief + sample CSV + automation are SEEDED so it runs flawlessly on stage. It
+# does NOT touch the authenticated Chrome on :9222 and publishes nothing.
+#
+# Usage:
+#   go-get-clients              two-pane tmux demo, attached (the show)
+#   go-get-clients --no-attach  build the session but don't attach (for capture)
+#   go-get-clients --headless   run in one pane (no tmux); prints both streams
+#   go-get-clients --print      show the resolved commands, launch nothing
+#
+# Env:
+#   PAT_DEMO_SPEED   narration pace multiplier (default 1.0; 0.5 = 2x faster)
+#   PAT_DEMO_SESSION tmux session name (default: pat-demo)
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"   # demo -> scripts -> passive-pat -> repo
+ENV_FILE="${PAT_ENV_FILE:-$REPO_ROOT/.env.local}"
+PY="${PAT_PYTHON:-python3}"
+RUN_DEMO="$SCRIPT_DIR/run_demo.py"
+SESSION="${PAT_DEMO_SESSION:-pat-demo}"
+STREAM="${PAT_DEMO_STREAM:-${TMPDIR:-/tmp}/pat-demo/right_stream.log}"
+
+# Load Modal creds (+ any others) so the real sandbox can authenticate. The
+# orchestrator ALSO sources .env.local itself, so this is belt-and-suspenders.
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE" 2>/dev/null || true
+  set +a
+fi
+export PAT_DEMO_SPEED="${PAT_DEMO_SPEED:-1.0}"
+
+MODE="attach"
+for arg in "${@:-}"; do
+  case "$arg" in
+    --no-attach) MODE="no-attach" ;;
+    --headless)  MODE="headless" ;;
+    --print|-n)  MODE="print" ;;
+    "" ) ;;
+    -h|--help)
+      sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) echo "[go-get-clients] WARN: ignoring unknown arg: $arg" >&2 ;;
+  esac
+done
+
+# Fresh, empty stream file so the viewer (opens at pos 0) and the orchestrator
+# (appends) agree on a clean slate every run.
+mkdir -p "$(dirname "$STREAM")"
+: > "$STREAM"
+
+ORCH_CMD=( "$PY" "$RUN_DEMO" orchestrate --stream "$STREAM" )
+VIEW_CMD=( "$PY" "$RUN_DEMO" view --stream "$STREAM" )
+
+if [[ "$MODE" == "print" ]]; then
+  echo "[go-get-clients] session : $SESSION"
+  echo "[go-get-clients] stream  : $STREAM"
+  echo "[go-get-clients] LEFT    : ${ORCH_CMD[*]}"
+  echo "[go-get-clients] RIGHT   : ${VIEW_CMD[*]}"
+  exit 0
+fi
+
+if [[ "$MODE" == "headless" ]]; then
+  exec "$PY" "$RUN_DEMO" headless --stream "$STREAM"
+fi
+
+command -v tmux >/dev/null 2>&1 || {
+  echo "[go-get-clients] ERROR: tmux not found. Use --headless, or:" >&2
+  echo "    brew install tmux" >&2
+  exit 1
+}
+
+# Rebuild the session from scratch.
+tmux kill-session -t "$SESSION" 2>/dev/null || true
+tmux new-session -d -s "$SESSION" -x 230 -y 52
+
+# Pane 0 = LEFT (Pat brain). Pane 1 = RIGHT (Modal sandbox stream).
+tmux split-window -h -t "$SESSION:0.0"
+tmux select-pane -t "$SESSION:0.0" -T "PAT / HERMES (brain)"
+tmux select-pane -t "$SESSION:0.1" -T "MODAL SANDBOX (real)"
+tmux set-option -t "$SESSION" pane-border-status top >/dev/null 2>&1 || true
+tmux set-option -t "$SESSION" mouse on >/dev/null 2>&1 || true
+
+# Start the RIGHT viewer first so it is tailing before the LEFT writes.
+tmux send-keys -t "$SESSION:0.1" "clear; ${VIEW_CMD[*]}" C-m
+sleep 0.4
+tmux send-keys -t "$SESSION:0.0" "clear; ${ORCH_CMD[*]}" C-m
+
+echo "[go-get-clients] launched session '$SESSION' (LEFT=Pat, RIGHT=Modal)."
+echo "[go-get-clients] stream: $STREAM"
+
+if [[ "$MODE" == "no-attach" ]]; then
+  echo "[go-get-clients] not attaching (--no-attach). Attach with:  tmux attach -t $SESSION"
+  exit 0
+fi
+
+if [[ -n "${TMUX:-}" ]]; then
+  tmux switch-client -t "$SESSION"
+else
+  tmux attach -t "$SESSION"
+fi
